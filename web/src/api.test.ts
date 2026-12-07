@@ -231,6 +231,14 @@ describe("AdminApi", () => {
         created_at: "",
         expires_at: "",
       }),
+    ).toBe(true);    expect(
+      isCommandFinal({
+        id: "x",
+        action: "ota_install",
+        state: "unknown",
+        created_at: "",
+        expires_at: "",
+      }),
     ).toBe(true);
   });
 });
