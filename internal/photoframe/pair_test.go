@@ -67,7 +67,7 @@ func frames(t *testing.T, s *Service) [][]byte {
 }
 
 func TestConsecutivePortraitsShareOneFrame(t *testing.T) {
-	src := &shapeSource{assets: []Asset{{"p-red", "1"}, {"p-blue", "1"}, {"l-white", "1"}, {"p-green", "1"}, {"tall", "1"}}, opens: map[string]int{}}
+	src := &shapeSource{assets: []Asset{{ID: "p-red", Revision: "1"}, {ID: "p-blue", Revision: "1"}, {ID: "l-white", Revision: "1"}, {ID: "p-green", Revision: "1"}, {ID: "tall", Revision: "1"}}, opens: map[string]int{}}
 	s := New(true, src, 300, 60, 900, 32)
 	s.Configure(RenderOptions{Layout: "adaptive", CropLimitPercent: 10}, "sequential")
 	s.refresh(context.Background())
@@ -97,7 +97,7 @@ func TestConsecutivePortraitsShareOneFrame(t *testing.T) {
 		}
 	}
 	// Removing one member of a pair drops the pair frame.
-	src.assets = []Asset{{"p-red", "1"}, {"l-white", "1"}, {"p-green", "1"}, {"tall", "1"}}
+	src.assets = []Asset{{ID: "p-red", Revision: "1"}, {ID: "l-white", Revision: "1"}, {ID: "p-green", Revision: "1"}, {ID: "tall", Revision: "1"}}
 	s.refresh(context.Background())
 	for _, f := range frames(t, s) {
 		if pixel(f, Width-100, 300) == 0x001f {
@@ -107,7 +107,7 @@ func TestConsecutivePortraitsShareOneFrame(t *testing.T) {
 }
 
 func TestCoverLayoutNeverPairs(t *testing.T) {
-	src := &shapeSource{assets: []Asset{{"p-red", "1"}, {"p-blue", "1"}}}
+	src := &shapeSource{assets: []Asset{{ID: "p-red", Revision: "1"}, {ID: "p-blue", Revision: "1"}}}
 	s := New(true, src, 300, 60, 900, 32)
 	s.Configure(RenderOptions{Layout: "cover", CropLimitPercent: 10}, "sequential")
 	s.refresh(context.Background())

@@ -384,6 +384,24 @@ event share the lower edge at y=576. IDs are scoped to device, style, geometry
 and content; refresh cadence and expiry remain unchanged. This behavior requires HomeDash v1.0.29 or newer; physical-device memory and
 long-running Wi-Fi acceptance remain separate from server and simulator checks.
 
+### Native photo info block and captions (HomeDash v1.0.48)
+
+The manifest additionally advertises `info_context_version: 4` (the v3 keys stay,
+so older firmware keeps the v3 scene). V4 clients request
+`/api/photo-frame/v4/context` with the same API key, device ID and device binding.
+It carries data, not rasters: `clock` (as in v3), `weather`
+(`temp`, `code`, `is_day`, localized `condition`, optional `min`/`max`,
+`expires_at`) and `event` (`title`, `start`, `end`, `partial`, `expires_at`), each
+`null` when hidden, disabled or expired. Selection, hold and expiry follow the v3
+scene rules. The display draws one glass block bottom-left and computes the
+countdown itself.
+
+Manifest frames may carry `meta: {"taken": "YYYY-MM-DD", "place": "…"}` from
+Immich (`localDateTime`, then EXIF city, state or country); a pair keeps only the
+facts both photos share. Text sent to the display (titles, places, conditions) is
+folded to the firmware font coverage: marks the fonts lack are dropped
+(`Göreme` → `Goreme`), typographic quotes become ASCII, other characters are removed.
+
 ## License
 
 MIT

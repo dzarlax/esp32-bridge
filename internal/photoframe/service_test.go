@@ -73,7 +73,7 @@ type manySource struct{ FixtureSource }
 func (manySource) List(context.Context) ([]Asset, error) {
 	out := make([]Asset, 12)
 	for i := range out {
-		out[i] = Asset{fmt.Sprintf("%d", i), "1"}
+		out[i] = Asset{ID: fmt.Sprintf("%d", i), Revision: "1"}
 	}
 	return out, nil
 }
@@ -173,7 +173,7 @@ func (s *changingSource) Open(ctx context.Context, a Asset) (io.ReadCloser, erro
 	return s.FixtureSource.Open(ctx, a)
 }
 func TestSourceRemovalRevokesBorrowAndRecoversFromEmpty(t *testing.T) {
-	src := &changingSource{assets: []Asset{{"red", "1"}}}
+	src := &changingSource{assets: []Asset{{ID: "red", Revision: "1"}}}
 	s := New(true, src, 300, 60, 900, 32)
 	s.refresh(context.Background())
 	old := s.Manifest().Frames[0].ID
@@ -193,7 +193,7 @@ func TestSourceRemovalRevokesBorrowAndRecoversFromEmpty(t *testing.T) {
 	if len(s.cache) != 0 || len(s.byAsset) != 0 || s.Manifest().State != "empty" {
 		t.Fatal("empty album not purged")
 	}
-	src.assets = []Asset{{"red", "1"}}
+	src.assets = []Asset{{ID: "red", Revision: "1"}}
 	s.refresh(context.Background())
 	if s.Manifest().State != "ready" {
 		t.Fatal("empty album never recovers")
@@ -202,7 +202,7 @@ func TestSourceRemovalRevokesBorrowAndRecoversFromEmpty(t *testing.T) {
 func TestSourceAuthorizationRevocation(t *testing.T) {
 	for _, duringOpen := range []bool{false, true} {
 		t.Run(fmt.Sprint(duringOpen), func(t *testing.T) {
-			src := &changingSource{assets: []Asset{{"red", "1"}}}
+			src := &changingSource{assets: []Asset{{ID: "red", Revision: "1"}}}
 			s := New(true, src, 300, 60, 900, 32)
 			s.refresh(context.Background())
 			old := s.Manifest().Frames[0].ID
@@ -211,7 +211,7 @@ func TestSourceAuthorizationRevocation(t *testing.T) {
 				t.Fatal("initial borrow")
 			}
 			if duringOpen {
-				src.assets = append(src.assets, Asset{"blue", "1"})
+				src.assets = append(src.assets, Asset{ID: "blue", Revision: "1"})
 				src.openErr = ErrAccessDenied
 			} else {
 				src.listErr = ErrAccessDenied
@@ -234,7 +234,7 @@ func TestSourceAuthorizationRevocation(t *testing.T) {
 	}
 }
 func TestTransientFailureCannotExtendCachedFrameLifetime(t *testing.T) {
-	src := &changingSource{assets: []Asset{{"red", "1"}}}
+	src := &changingSource{assets: []Asset{{ID: "red", Revision: "1"}}}
 	s := New(true, src, 300, 60, 60, 32)
 	s.refresh(context.Background())
 	old := s.Manifest().Frames[0].ID
@@ -313,7 +313,7 @@ func TestImmichSourceThroughRendererAndCache(t *testing.T) {
 }
 
 func TestBorrowDuringRevocation(t *testing.T) {
-	src := &changingSource{assets: []Asset{{"red", "1"}}}
+	src := &changingSource{assets: []Asset{{ID: "red", Revision: "1"}}}
 	s := New(true, src, 300, 60, 900, 32)
 	s.refresh(context.Background())
 	old := s.Manifest().Frames[0].ID
