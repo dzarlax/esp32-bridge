@@ -44,6 +44,8 @@ The ESP32 has limited memory and TLS connections. Instead of making 7+ HTTPS cal
 | `/api/photo-frame/v1/overlays/{render_id}` | GET | Immutable RGB565 weather or event card |
 | `/api/ota/check?v=X.Y.Z` | GET | Compares version against latest GitHub Release |
 | `/api/ota/firmware` | GET | Proxies firmware binary from GitHub Release |
+| `/api/notice/v1/publish` | POST | Voice-gateway notice cards (bearer: voice publisher token) |
+| `/api/notice/v1/current` | GET | Active notice cards for the display, best first, relative expiry |
 | `/health` | GET | Server health check with uptime |
 
 `/api/calendar` keeps its JSON array response and adds the optional
@@ -506,6 +508,32 @@ as success merely because the target version is later observed.
 private JSONL and a summary. It cannot restart or flash a device, and its result
 is separate from physical acceptance. See [the device acceptance checklist](docs/device-acceptance-checklist.md)
 for three supervised restarts, a 24-hour run, and day/night checks.
+
+### Notice cards (voice gateway)
+
+The voice gateway publishes short-lived reminder cards ("meeting in 10 minutes")
+with `POST /api/notice/v1/publish`, following the gateway's notice display
+protocol v1. It authenticates with `Authorization: Bearer` set to
+`VOICE_PUSH_PUBLISHER_TOKEN` (the gateway's `display_token`); the optional
+`NOTICE_PUBLISHER_TOKEN` adds a second token valid only for this path. Without
+either token both notice endpoints answer 404.
+
+- Body: JSON, at most 4 KiB, `Content-Type: application/json`, unknown fields ignored.
+- Active cards are idempotent by `notice_id`: a retry with equal content changes
+  nothing; changed content replaces the card in place and bumps its `rev`.
+- `cleared` removes the card and is remembered for at least 24 h (or until the
+  card's `expires_at`), so a late `active` for that id is a no-op. Clearing an
+  unknown id and publishing an already expired card both answer 204.
+- If no display has polled `GET /api/notice/v1/current` within 60 s the Bridge
+  answers an `active` card with 503, so the gateway keeps retrying until expiry.
+  Bad input is 400/413/415/422; error bodies never echo notice text.
+- Text is personal data: memory only, never logged, dropped at `expires_at`
+  (capped at 48 h). At most 32 cards are held; the least urgent, oldest is
+  evicted first. A Bridge restart drops all cards.
+
+The display polls `GET /api/notice/v1/current` (`X-API-Key`) every 10 s and gets at
+most four cards, most urgent then newest, each with `rev` and `expires_in_ms`
+(relative, so the display enforces expiry with its own monotonic clock).
 
 ### Pairing rollback guard
 

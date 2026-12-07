@@ -14,6 +14,7 @@ import (
 	"esp32-bridge/internal/app"
 	"esp32-bridge/internal/config"
 	"esp32-bridge/internal/management"
+	"esp32-bridge/internal/notice"
 	"esp32-bridge/internal/settings"
 	"esp32-bridge/internal/voicepairsetup"
 	"esp32-bridge/internal/voicepush"
@@ -98,6 +99,19 @@ func main() {
 		mux.Handle("/settings/", webui.Handler())
 		mux.HandleFunc("/settings", func(w http.ResponseWriter, r *http.Request) { http.Redirect(w, r, "/settings/", http.StatusSeeOther) })
 		log.Print("Administration panel enabled")
+	}
+	// Notice cards (voice gateway -> display) use the voice publisher bearer;
+	// NOTICE_PUBLISHER_TOKEN optionally adds a distinct one for this path only.
+	noticeToken := os.Getenv("NOTICE_PUBLISHER_TOKEN")
+	if noticeToken != "" && (len(noticeToken) < 24 || noticeToken == cfg.APIKey || strings.ContainsAny(noticeToken, " \t\r\n")) {
+		log.Fatal("invalid NOTICE_PUBLISHER_TOKEN")
+	}
+	notices := notice.New([]string{publisherToken, noticeToken}, cfg.APIKey)
+	notices.Start()
+	defer notices.Close()
+	notices.Register(mux)
+	if notices.Enabled() {
+		log.Print("Notice cards enabled")
 	}
 	mux.Handle("/", runtime)
 	server := &http.Server{Addr: cfg.ListenAddr, Handler: mux, TLSConfig: tlsConfig, ReadHeaderTimeout: 10 * time.Second, ReadTimeout: 30 * time.Second, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 16 << 10}
