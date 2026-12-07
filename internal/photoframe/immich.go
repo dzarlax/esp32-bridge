@@ -298,6 +298,63 @@ func (s *ImmichSource) Open(ctx context.Context, asset Asset) (io.ReadCloser, er
 	return &boundedBody{ReadCloser: resp.Body, remaining: immichMaxPreview}, nil
 }
 
+type immichFace struct {
+	X1          *float64 `json:"boundingBoxX1"`
+	Y1          *float64 `json:"boundingBoxY1"`
+	X2          *float64 `json:"boundingBoxX2"`
+	Y2          *float64 `json:"boundingBoxY2"`
+	ImageWidth  float64  `json:"imageWidth"`
+	ImageHeight float64  `json:"imageHeight"`
+}
+
+// Focus returns the union of the asset's detected faces, as fractions of the
+// image. It is best effort: any failure, including a key without face access,
+// only means a centred crop, and never revokes the album or its allowlist.
+// Face data is used for the crop and not kept.
+func (s *ImmichSource) Focus(ctx context.Context, asset Asset) (*FocusBox, bool) {
+	s.mu.RLock()
+	revision, ok := s.allowlist[asset.ID]
+	s.mu.RUnlock()
+	if !ok || !validUUID(asset.ID) || asset.Revision != revision {
+		return nil, false
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, s.endpoint("/api/faces?id="+url.QueryEscape(asset.ID)), nil)
+	if err != nil {
+		return nil, false
+	}
+	req.Header.Set("X-API-Key", s.apiKey)
+	req.Header.Set("Accept", "application/json")
+	resp, err := s.client.Do(req)
+	if err != nil {
+		return nil, false
+	}
+	if resp.StatusCode != http.StatusOK {
+		resp.Body.Close()
+		return nil, false
+	}
+	var faces []immichFace
+	if err := readJSON(resp, &faces); err != nil {
+		return nil, false
+	}
+	var box *FocusBox
+	for _, f := range faces {
+		if f.X1 == nil || f.Y1 == nil || f.X2 == nil || f.Y2 == nil || f.ImageWidth <= 0 || f.ImageHeight <= 0 {
+			continue
+		}
+		face := FocusBox{*f.X1 / f.ImageWidth, *f.Y1 / f.ImageHeight, *f.X2 / f.ImageWidth, *f.Y2 / f.ImageHeight}
+		if !face.valid() {
+			continue
+		}
+		if box == nil {
+			box = &face
+			continue
+		}
+		box.X1, box.Y1 = min(box.X1, face.X1), min(box.Y1, face.Y1)
+		box.X2, box.Y2 = max(box.X2, face.X2), max(box.Y2, face.Y2)
+	}
+	return box, box != nil
+}
+
 type boundedBody struct {
 	io.ReadCloser
 	remaining int64

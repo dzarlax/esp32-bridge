@@ -24,63 +24,155 @@ var renderSlots = make(chan struct{}, 1)
 type RenderOptions struct {
 	Layout           string
 	CropLimitPercent int
+	// Focus, when set, moves a cover crop to keep this region (e.g. faces) in view.
+	Focus *FocusBox
 }
 
 func Render(ctx context.Context, r io.Reader) ([]byte, error) {
 	return RenderWithOptions(ctx, r, RenderOptions{Layout: "adaptive", CropLimitPercent: 10})
 }
 
-func RenderWithOptions(ctx context.Context, r io.Reader, options RenderOptions) ([]byte, error) {
-	if (options.Layout != "adaptive" && options.Layout != "contain" && options.Layout != "cover") || options.CropLimitPercent < 0 || options.CropLimitPercent > 40 {
-		return nil, errors.New("invalid render options")
-	}
+func validOptions(options RenderOptions) bool {
+	return (options.Layout == "adaptive" || options.Layout == "contain" || options.Layout == "cover") &&
+		options.CropLimitPercent >= 0 && options.CropLimitPercent <= 40
+}
 
+func acquireRenderSlot(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return err
 	}
 	select {
 	case renderSlots <- struct{}{}:
+		return nil
 	case <-ctx.Done():
-		return nil, ctx.Err()
+		return ctx.Err()
 	}
-	defer func() { <-renderSlots }()
+}
+
+func readSource(r io.Reader) ([]byte, error) {
 	data, err := io.ReadAll(io.LimitReader(r, maxSource+1))
 	if err != nil || len(data) > maxSource {
 		return nil, errors.New("source read failed or exceeded limit")
 	}
+	return data, nil
+}
+
+func RenderWithOptions(ctx context.Context, r io.Reader, options RenderOptions) ([]byte, error) {
+	if !validOptions(options) {
+		return nil, errors.New("invalid render options")
+	}
+	if err := acquireRenderSlot(ctx); err != nil {
+		return nil, err
+	}
+	defer func() { <-renderSlots }()
+	data, err := readSource(r)
+	if err != nil {
+		return nil, err
+	}
+	p, ow, oh, err := decodePhoto(data)
+	if err != nil {
+		return nil, err
+	}
+	return renderComposed(ctx, p, ow, oh, options)
+}
+
+// Gap between the two photos of a portrait pair, and its colour.
+const pairGap = 6
+
+var pairGapColor = [3]uint8{0x0b, 0x0d, 0x0f}
+
+// RenderPair places two portrait photos side by side, each cover-cropped
+// (around its focus box when given) into half of the frame.
+func RenderPair(ctx context.Context, left, right []byte, leftFocus, rightFocus *FocusBox) ([]byte, error) {
+	if err := acquireRenderSlot(ctx); err != nil {
+		return nil, err
+	}
+	defer func() { <-renderSlots }()
+	lp, lw, lh, err := decodePhoto(left)
+	if err != nil {
+		return nil, err
+	}
+	rp, rw, rh, err := decodePhoto(right)
+	if err != nil {
+		return nil, err
+	}
+	canvas := image.NewRGBA(image.Rect(0, 0, Width, Height))
+	for i := 0; i < len(canvas.Pix); i += 4 {
+		canvas.Pix[i], canvas.Pix[i+1], canvas.Pix[i+2], canvas.Pix[i+3] = pairGapColor[0], pairGapColor[1], pairGapColor[2], 255
+	}
+	half := (Width - pairGap) / 2
+	if err := drawCover(ctx, canvas, image.Rect(0, 0, half, Height), lp, lw, lh, leftFocus); err != nil {
+		return nil, err
+	}
+	if err := drawCover(ctx, canvas, image.Rect(Width-half, 0, Width, Height), rp, rw, rh, rightFocus); err != nil {
+		return nil, err
+	}
+	return toRGB565(ctx, canvas)
+}
+
+// PhotoShape reads only the header and EXIF orientation of an encoded photo and
+// returns its displayed (oriented) size, applying the same checks as Render.
+func PhotoShape(data []byte) (int, int, error) {
+	_, ow, oh, _, err := checkPhoto(data)
+	return ow, oh, err
+}
+
+// Pairable reports whether a photo of this displayed size goes into a portrait
+// pair under these options: portrait, letterboxed alone, and not extremely tall.
+func Pairable(ow, oh int, options RenderOptions) bool {
+	if options.Layout == "cover" || oh <= ow || 2*ow < oh {
+		return false
+	}
+	return !(options.Layout == "adaptive" && cropWithinPercent(ow, oh, options.CropLimitPercent))
+}
+
+func checkPhoto(data []byte) (format string, ow, oh, orient int, err error) {
 	cfg, format, err := image.DecodeConfig(bytes.NewReader(data))
 	if err != nil || (format != "jpeg" && format != "png" && format != "webp") || cfg.Width <= 0 || cfg.Height <= 0 || int64(cfg.Width)*int64(cfg.Height) > maxPixels {
-		return nil, errors.New("unsupported image or dimensions")
+		return "", 0, 0, 1, errors.New("unsupported image or dimensions")
+	}
+	if format == "jpeg" {
+		if _, supported := jpegProfile(data); !supported {
+			return "", 0, 0, 1, errors.New("unsupported color profile")
+		}
+	}
+	if (format == "png" && bytes.Contains(data, []byte("iCCP"))) || (format == "webp" && webPHasProfile(data)) {
+		return "", 0, 0, 1, errors.New("unsupported color profile")
+	}
+	orient = 1
+	if format == "jpeg" {
+		orient, err = orientation(data)
+		if err != nil {
+			return "", 0, 0, 1, err
+		}
+	}
+	ow, oh = cfg.Width, cfg.Height
+	if orient >= 5 {
+		ow, oh = oh, ow
+	}
+	return format, ow, oh, orient, nil
+}
+
+func decodePhoto(data []byte) (orientedPhoto, int, int, error) {
+	format, ow, oh, orient, err := checkPhoto(data)
+	if err != nil {
+		return orientedPhoto{}, 0, 0, err
 	}
 	// Only the two pinned libvips sRGB/Display P3 JPEG profiles are supported.
 	convertP3 := false
 	if format == "jpeg" {
-		profile, supported := jpegProfile(data)
-		if !supported {
-			return nil, errors.New("unsupported color profile")
-		}
+		profile, _ := jpegProfile(data)
 		convertP3 = profile == libvipsP3Hash
-	}
-	if (format == "png" && bytes.Contains(data, []byte("iCCP"))) || (format == "webp" && webPHasProfile(data)) {
-		return nil, errors.New("unsupported color profile")
-	}
-	orient := 1
-	if format == "jpeg" {
-		orient, err = orientation(data)
-		if err != nil {
-			return nil, err
-		}
 	}
 	img, _, err := image.Decode(bytes.NewReader(data))
 	if err != nil {
-		return nil, errors.New("decode failed")
+		return orientedPhoto{}, 0, 0, errors.New("decode failed")
 	}
-	sw, sh := cfg.Width, cfg.Height
-	ow, oh := sw, sh
+	sw, sh := ow, oh
 	if orient >= 5 {
-		ow, oh = sh, sw
+		sw, sh = oh, ow
 	}
-	return renderComposed(ctx, orientedPhoto{img: img, width: sw, height: sh, orientation: orient, p3: convertP3}, ow, oh, options)
+	return orientedPhoto{img: img, width: sw, height: sh, orientation: orient, p3: convertP3}, ow, oh, nil
 }
 
 func webPHasProfile(data []byte) bool {

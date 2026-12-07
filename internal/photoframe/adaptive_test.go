@@ -33,7 +33,7 @@ func TestAdaptivePortraitPreservesTopAndBottom(t *testing.T) {
 	for _, p := range []struct {
 		x, y int
 		want uint16
-	}{{Width / 2, 10, 0xf800}, {Width / 2, Height - 11, 0x001f}, {Width / 2, Height / 2, 0x07e0}, {Width / 2, 149, 0xf800}, {Width / 2, 150, 0x07e0}, {Width / 2, 449, 0x07e0}, {Width / 2, 450, 0x001f}} {
+	}{{Width / 2, 10, 0xf800}, {Width / 2, Height - 11, 0x001f}, {Width / 2, Height / 2, 0x07e0}, {Width / 2, 146, 0xf800}, {Width / 2, 153, 0x07e0}, {Width / 2, 446, 0x07e0}, {Width / 2, 453, 0x001f}} {
 		got := binary.LittleEndian.Uint16(out[(p.y*Width+p.x)*2:])
 		if got != p.want {
 			t.Fatalf("portrait content at %d,%d = %04x, want %04x", p.x, p.y, got, p.want)

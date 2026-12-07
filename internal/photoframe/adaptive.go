@@ -4,13 +4,15 @@ import (
 	"context"
 	"encoding/binary"
 	"image"
+	"math"
 
 	xdraw "golang.org/x/image/draw"
 )
 
 const maxCropLossPercent = 10
 const backgroundWidth, backgroundHeight = Width / 8, Height / 8
-const backgroundBrightness = 70
+const backgroundBrightness = 55
+const shadowWidth, shadowStrength = 28, 45
 const blurRadius, blurPasses = 4, 3
 
 type orientedPhoto struct {
@@ -60,21 +62,112 @@ func writeRGB565(out []byte, x, y int, r, g, b uint32) {
 	binary.LittleEndian.PutUint16(out[offset:offset+2], v)
 }
 
-func renderCover(ctx context.Context, p orientedPhoto, ow, oh int) ([]byte, error) {
+// FocusBox is a region of the oriented photo, as fractions of its width and
+// height, that a cover crop should keep in view (for example detected faces).
+type FocusBox struct{ X1, Y1, X2, Y2 float64 }
+
+func (f *FocusBox) valid() bool {
+	return f != nil && f.X1 >= 0 && f.Y1 >= 0 && f.X2 <= 1 && f.Y2 <= 1 && f.X2 > f.X1 && f.Y2 > f.Y1
+}
+
+// coverCrop returns the oriented-space rectangle with the dw:dh aspect that a
+// cover render keeps: centred on the focus box when there is one, else on the photo.
+func coverCrop(ow, oh, dw, dh int, focus *FocusBox) image.Rectangle {
+	cw, ch := ow, oh
+	if int64(ow)*int64(dh) > int64(oh)*int64(dw) {
+		cw = int(math.Round(float64(oh) * float64(dw) / float64(dh)))
+	} else {
+		ch = int(math.Round(float64(ow) * float64(dh) / float64(dw)))
+	}
+	cw, ch = max(1, min(cw, ow)), max(1, min(ch, oh))
+	cx, cy := float64(ow)/2, float64(oh)/2
+	if focus.valid() {
+		cx = (focus.X1 + focus.X2) / 2 * float64(ow)
+		cy = (focus.Y1 + focus.Y2) / 2 * float64(oh)
+	}
+	x0 := max(0, min(ow-cw, int(math.Round(cx-float64(cw)/2))))
+	y0 := max(0, min(oh-ch, int(math.Round(cy-float64(ch)/2))))
+	return image.Rect(x0, y0, x0+cw, y0+ch)
+}
+
+// scaled resamples an oriented-space crop to dw x dh with Catmull-Rom. Scaling
+// runs on the stored (unrotated) pixels; orientation and Display P3 conversion
+// are applied afterwards on the small result.
+func (p orientedPhoto) scaled(ctx context.Context, crop image.Rectangle, dw, dh int) (*image.RGBA, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	x1, y1 := sourcePoint(p.orientation, crop.Min.X, crop.Min.Y, p.width, p.height)
+	x2, y2 := sourcePoint(p.orientation, crop.Max.X-1, crop.Max.Y-1, p.width, p.height)
+	src := image.Rect(min(x1, x2), min(y1, y2), max(x1, x2)+1, max(y1, y2)+1).Add(p.img.Bounds().Min)
+	sw, sh := dw, dh
+	if p.orientation >= 5 {
+		sw, sh = dh, dw
+	}
+	tmp := image.NewRGBA(image.Rect(0, 0, sw, sh))
+	xdraw.CatmullRom.Scale(tmp, tmp.Bounds(), p.img, src, xdraw.Src, nil)
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	out := tmp
+	if p.orientation > 1 {
+		out = image.NewRGBA(image.Rect(0, 0, dw, dh))
+		for y := 0; y < dh; y++ {
+			for x := 0; x < dw; x++ {
+				sx, sy := sourcePoint(p.orientation, x, y, sw, sh)
+				copy(out.Pix[out.PixOffset(x, y):out.PixOffset(x, y)+4], tmp.Pix[tmp.PixOffset(sx, sy):tmp.PixOffset(sx, sy)+4])
+			}
+		}
+	}
+	if p.p3 {
+		for i := 0; i+3 < len(out.Pix); i += 4 {
+			r, g, b := p3ToSRGB(uint32(out.Pix[i])*257, uint32(out.Pix[i+1])*257, uint32(out.Pix[i+2])*257)
+			out.Pix[i], out.Pix[i+1], out.Pix[i+2] = uint8(r>>8), uint8(g>>8), uint8(b>>8)
+		}
+	}
+	return out, nil
+}
+
+func drawCover(ctx context.Context, canvas *image.RGBA, r image.Rectangle, p orientedPhoto, ow, oh int, focus *FocusBox) error {
+	img, err := p.scaled(ctx, coverCrop(ow, oh, r.Dx(), r.Dy(), focus), r.Dx(), r.Dy())
+	if err != nil {
+		return err
+	}
+	xdraw.Draw(canvas, r, img, image.Point{}, xdraw.Src)
+	return nil
+}
+
+// bayer4 is a 4x4 ordered-dither matrix (values 0..15).
+var bayer4 = [4][4]uint8{{0, 8, 2, 10}, {12, 4, 14, 6}, {3, 11, 1, 9}, {15, 7, 13, 5}}
+
+// toRGB565 quantizes with ordered dithering, so smooth gradients (skies, the
+// blurred fill) do not turn into visible bands on the 16-bit panel. Pure
+// black and white stay exact.
+func toRGB565(ctx context.Context, canvas *image.RGBA) ([]byte, error) {
 	out := make([]byte, FrameBytes)
-	den, step, originX, originY := coverSampling(ow, oh, Width, Height)
 	for y := 0; y < Height; y++ {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		oy := int((originY + int64(y)*step) / den)
 		for x := 0; x < Width; x++ {
-			ox := int((originX + int64(x)*step) / den)
-			r, g, b := p.sample(ox, oy)
-			writeRGB565(out, x, y, r, g, b)
+			i := canvas.PixOffset(x, y)
+			d := uint32(bayer4[y&3][x&3])
+			r := min(255, uint32(canvas.Pix[i])+d/2) >> 3
+			g := min(255, uint32(canvas.Pix[i+1])+d/4) >> 2
+			b := min(255, uint32(canvas.Pix[i+2])+d/2) >> 3
+			v := uint16(r)<<11 | uint16(g)<<5 | uint16(b)
+			binary.LittleEndian.PutUint16(out[(y*Width+x)*2:], v)
 		}
 	}
 	return out, nil
+}
+
+func renderCover(ctx context.Context, p orientedPhoto, ow, oh int) ([]byte, error) {
+	canvas := image.NewRGBA(image.Rect(0, 0, Width, Height))
+	if err := drawCover(ctx, canvas, canvas.Bounds(), p, ow, oh, nil); err != nil {
+		return nil, err
+	}
+	return toRGB565(ctx, canvas)
 }
 
 func containRect(ow, oh int) image.Rectangle {
@@ -91,57 +184,58 @@ func containRect(ow, oh int) image.Rectangle {
 func renderAdaptive(ctx context.Context, p orientedPhoto, ow, oh int) ([]byte, error) {
 	return renderComposed(ctx, p, ow, oh, RenderOptions{Layout: "adaptive", CropLimitPercent: 10})
 }
+
 func renderComposed(ctx context.Context, p orientedPhoto, ow, oh int, options RenderOptions) ([]byte, error) {
+	canvas := image.NewRGBA(image.Rect(0, 0, Width, Height))
 	if options.Layout == "cover" || (options.Layout == "adaptive" && cropWithinPercent(ow, oh, options.CropLimitPercent)) {
-		return renderCover(ctx, p, ow, oh)
-	}
-	small := image.NewRGBA(image.Rect(0, 0, backgroundWidth, backgroundHeight))
-	den, step, originX, originY := coverSampling(ow, oh, backgroundWidth, backgroundHeight)
-	for y := 0; y < backgroundHeight; y++ {
-		if err := ctx.Err(); err != nil {
+		if err := drawCover(ctx, canvas, canvas.Bounds(), p, ow, oh, options.Focus); err != nil {
 			return nil, err
 		}
-		for x := 0; x < backgroundWidth; x++ {
-			r, g, b := p.sample(int((originX+int64(x)*step)/den), int((originY+int64(y)*step)/den))
-			i := small.PixOffset(x, y)
-			small.Pix[i], small.Pix[i+1], small.Pix[i+2], small.Pix[i+3] = uint8(r>>8), uint8(g>>8), uint8(b>>8), 255
-		}
+		return toRGB565(ctx, canvas)
+	}
+	if err := drawContain(ctx, canvas, p, ow, oh); err != nil {
+		return nil, err
+	}
+	return toRGB565(ctx, canvas)
+}
+
+// drawContain letterboxes the whole photo over a dark blurred copy of itself,
+// with a soft shadow next to the photo so the fill reads as background.
+func drawContain(ctx context.Context, canvas *image.RGBA, p orientedPhoto, ow, oh int) error {
+	small, err := p.scaled(ctx, coverCrop(ow, oh, backgroundWidth, backgroundHeight, nil), backgroundWidth, backgroundHeight)
+	if err != nil {
+		return err
 	}
 	scratch := image.NewRGBA(small.Bounds())
 	for range blurPasses {
 		if err := blurAxis(ctx, small, scratch, true); err != nil {
-			return nil, err
+			return err
 		}
 		if err := blurAxis(ctx, scratch, small, false); err != nil {
-			return nil, err
+			return err
 		}
 	}
-	background := image.NewRGBA(image.Rect(0, 0, Width, Height))
-	xdraw.BiLinear.Scale(background, background.Bounds(), small, small.Bounds(), xdraw.Src, nil)
-	out := make([]byte, FrameBytes)
+	xdraw.BiLinear.Scale(canvas, canvas.Bounds(), small, small.Bounds(), xdraw.Src, nil)
+	rect := containRect(ow, oh)
 	for y := 0; y < Height; y++ {
 		if err := ctx.Err(); err != nil {
-			return nil, err
+			return err
 		}
+		dy := max(rect.Min.Y-y, y-(rect.Max.Y-1), 0)
 		for x := 0; x < Width; x++ {
-			i := background.PixOffset(x, y)
-			writeRGB565(out, x, y, uint32(background.Pix[i])*257*backgroundBrightness/100, uint32(background.Pix[i+1])*257*backgroundBrightness/100, uint32(background.Pix[i+2])*257*backgroundBrightness/100)
+			dx := max(rect.Min.X-x, x-(rect.Max.X-1), 0)
+			d := max(dx, dy)
+			factor := backgroundBrightness
+			if d < shadowWidth {
+				factor = factor * (100 - shadowStrength*(shadowWidth-d)/shadowWidth) / 100
+			}
+			i := canvas.PixOffset(x, y)
+			for c := 0; c < 3; c++ {
+				canvas.Pix[i+c] = uint8(int(canvas.Pix[i+c]) * factor / 100)
+			}
 		}
 	}
-	// Paint the sharp full photo after the background, keeping its colors intact.
-	rect := containRect(ow, oh)
-	for y := 0; y < rect.Dy(); y++ {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		oy := int((2*int64(y) + 1) * int64(oh) / (2 * int64(rect.Dy())))
-		for x := 0; x < rect.Dx(); x++ {
-			ox := int((2*int64(x) + 1) * int64(ow) / (2 * int64(rect.Dx())))
-			r, g, b := p.sample(ox, oy)
-			writeRGB565(out, rect.Min.X+x, rect.Min.Y+y, r, g, b)
-		}
-	}
-	return out, nil
+	return drawCover(ctx, canvas, rect, p, ow, oh, nil)
 }
 
 // Three separable box passes approximate a strong Gaussian blur on the small
