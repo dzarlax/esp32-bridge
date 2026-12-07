@@ -449,3 +449,147 @@ func TestPhotoEventRefreshesAfterExpiry(t *testing.T) {
 		t.Fatalf("throttle: %d blocks, %d calls", len(c.Blocks), calls)
 	}
 }
+
+// Partial or failed calendar fetches keep the event card the display already
+// shows (same render, nothing to download); an expired card is re-rendered as
+// partial, and an event unconfirmed for photoEventKeepFor is dropped.
+func TestPhotoEventHeldThroughPartialAndFailedFetches(t *testing.T) {
+	now := time.Now().UTC()
+	mode := "complete"
+	client := &http.Client{Transport: overlayTransport(func(r *http.Request) (*http.Response, error) {
+		if mode == "offline" {
+			return nil, fmt.Errorf("offline")
+		}
+		status, complete := "ready", "true"
+		if mode == "partial" {
+			status, complete = "syncing", "false"
+		}
+		body := fmt.Sprintf(`{"complete":%s,"sources":[{"calendar_id":"a","status":%q,"stale":false}],"items":[{"id":"1","calendar_id":"a","title":"Meeting","start":{"date_time":%q},"end":{"date_time":%q}}]}`, complete, status, now.Add(time.Hour).Format(time.RFC3339), now.Add(2*time.Hour).Format(time.RFC3339))
+		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(body)), Header: http.Header{}}, nil
+	})}
+	h := New(nil, "secret", "", "", nil, nil, client)
+	h.SetCalendarPlatform("https://calendar.test", "token", []string{"a"}, "UTC")
+	h.SetPhotoOverlaySettings(settings.Screen{Locale: "en", Timezone: "UTC"}, settings.Photos{}, false, true)
+	eventBlock := func() *overlayBlock {
+		h.overlay.lastCalendar = time.Now().Add(-time.Minute)
+		r := httptest.NewRequest(http.MethodGet, "/api/photo-frame/v1/context", nil)
+		r.Header.Set("X-API-Key", "secret")
+		r.Header.Set("X-Device-ID", strings.Repeat("a", 32))
+		w := httptest.NewRecorder()
+		h.PhotoContext(w, r)
+		var c overlayContext
+		if err := json.Unmarshal(w.Body.Bytes(), &c); err != nil {
+			t.Fatalf("decode context: %v (%s)", err, w.Body.String())
+		}
+		for _, b := range c.Blocks {
+			if b.Kind == "event" {
+				return &b
+			}
+		}
+		return nil
+	}
+	first := eventBlock()
+	if first == nil {
+		t.Fatal("confirmed event not shown")
+	}
+	for _, m := range []string{"partial", "offline"} {
+		mode = m
+		if b := eventBlock(); b == nil || b.RenderID != first.RenderID {
+			t.Fatalf("%s fetch replaced the shown card: %+v", m, b)
+		}
+	}
+	mode = "partial"
+	h.overlay.eventExpiry = now.Add(-time.Second)
+	h.overlay.event.ExpiresAt = now.Add(-time.Second).Unix()
+	if b := eventBlock(); b == nil || b.RenderID == first.RenderID || !h.overlay.eventData.partial {
+		t.Fatalf("expired held card not re-rendered as partial: %+v", b)
+	}
+	h.overlay.eventConfirmed = time.Now().Add(-photoEventKeepFor - time.Second)
+	if b := eventBlock(); b != nil || h.overlay.eventData != nil {
+		t.Fatalf("event unconfirmed for too long still shown: %+v", b)
+	}
+	mode = "complete"
+	if b := eventBlock(); b == nil || h.overlay.eventData.partial {
+		t.Fatalf("confirmed event not restored: %+v", b)
+	}
+}
+
+// Another calendar syncing must not resurrect an event its own calendar
+// confirms gone (removed, or calendar disabled), and a held card never
+// outlives the retention deadline, even when every later fetch fails.
+func TestPhotoEventHoldOnlyForUnknownCalendarsAndDeadline(t *testing.T) {
+	now := time.Now().UTC()
+	mode := "complete"
+	client := &http.Client{Transport: overlayTransport(func(r *http.Request) (*http.Response, error) {
+		if mode == "offline" {
+			return nil, fmt.Errorf("offline")
+		}
+		item := fmt.Sprintf(`{"id":"1","calendar_id":"a","title":"Meeting","start":{"date_time":%q},"end":{"date_time":%q}}`, now.Add(time.Hour).Format(time.RFC3339), now.Add(2*time.Hour).Format(time.RFC3339))
+		sourceA, items, complete := `{"calendar_id":"a","status":"ready","stale":false}`, "["+item+"]", "false"
+		switch mode {
+		case "complete":
+			complete = "true"
+		case "removed":
+			items = "[]"
+		case "disabled":
+			sourceA, items = `{"calendar_id":"a","status":"disabled","stale":false}`, "[]"
+		case "a-syncing":
+			sourceA, items = `{"calendar_id":"a","status":"syncing","stale":false}`, "[]"
+		}
+		body := fmt.Sprintf(`{"complete":%s,"sources":[%s,{"calendar_id":"b","status":%q,"stale":false}],"items":%s}`, complete, sourceA, map[bool]string{true: "ready", false: "syncing"}[mode == "complete"], items)
+		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(body)), Header: http.Header{}}, nil
+	})}
+	h := New(nil, "secret", "", "", nil, nil, client)
+	h.SetCalendarPlatform("https://calendar.test", "token", []string{"a", "b"}, "UTC")
+	h.SetPhotoOverlaySettings(settings.Screen{Locale: "en", Timezone: "UTC"}, settings.Photos{}, false, true)
+	eventBlock := func() *overlayBlock {
+		h.overlay.lastCalendar = time.Now().Add(-time.Minute)
+		r := httptest.NewRequest(http.MethodGet, "/api/photo-frame/v1/context", nil)
+		r.Header.Set("X-API-Key", "secret")
+		r.Header.Set("X-Device-ID", strings.Repeat("a", 32))
+		w := httptest.NewRecorder()
+		h.PhotoContext(w, r)
+		var c overlayContext
+		if err := json.Unmarshal(w.Body.Bytes(), &c); err != nil {
+			t.Fatalf("decode context: %v (%s)", err, w.Body.String())
+		}
+		for _, b := range c.Blocks {
+			if b.Kind == "event" {
+				return &b
+			}
+		}
+		return nil
+	}
+	for _, m := range []string{"removed", "disabled"} {
+		mode = "complete"
+		if eventBlock() == nil {
+			t.Fatal("confirmed event not shown")
+		}
+		mode = m
+		if b := eventBlock(); b != nil || h.overlay.eventData != nil {
+			t.Fatalf("%s event resurrected while another calendar syncs: %+v", m, b)
+		}
+	}
+	// Its own calendar unknown: held. Re-rendered near the deadline, the card
+	// expires at the deadline and offline fetches cannot extend it.
+	mode = "complete"
+	if eventBlock() == nil {
+		t.Fatal("confirmed event not shown")
+	}
+	mode = "a-syncing"
+	h.overlay.eventConfirmed = time.Now().Add(-photoEventKeepFor + time.Minute)
+	h.overlay.eventExpiry = now.Add(-time.Second)
+	h.overlay.event.ExpiresAt = now.Add(-time.Second).Unix()
+	b := eventBlock()
+	deadline := h.overlay.eventConfirmed.Add(photoEventKeepFor)
+	if b == nil || h.overlay.eventExpiry.After(deadline) || b.ExpiresAt > deadline.Unix() {
+		t.Fatalf("held card expiry %v exceeds deadline %v", h.overlay.eventExpiry, deadline)
+	}
+	mode = "offline"
+	h.overlay.eventConfirmed = time.Now().Add(-photoEventKeepFor - time.Second)
+	h.overlay.eventExpiry = h.overlay.eventConfirmed.Add(photoEventKeepFor)
+	h.overlay.event.ExpiresAt = h.overlay.eventExpiry.Unix()
+	if b := eventBlock(); b != nil {
+		t.Fatalf("held card shown past the deadline while offline: %+v", b)
+	}
+}

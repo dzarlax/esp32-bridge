@@ -73,7 +73,14 @@ type overlayState struct {
 	weatherExpiry                   time.Time
 	eventData                       *photoEvent
 	eventExpiry                     time.Time
+	// When the calendar last confirmed eventData from complete or fresh data;
+	// a previous event is kept through partial or failed fetches only shortly.
+	eventConfirmed time.Time
 }
+
+// photoEventKeepFor bounds how long a shown event survives partial or failed
+// calendar fetches without being confirmed again.
+const photoEventKeepFor = 15 * time.Minute
 
 func enabled(p *bool) bool { return p == nil || *p }
 func (h *Handler) SetPhotoOverlaySettings(s settings.Screen, p settings.Photos, weather, calendar bool) {
@@ -171,10 +178,20 @@ func (h *Handler) refreshOverlay(r *http.Request, s *overlayState) {
 	sinceCalendar := now.Sub(s.lastCalendar)
 	if s.calendarEnabled && enabled(s.photos.ShowEvent) && (sinceCalendar >= time.Minute || (eventExpired && sinceCalendar >= 5*time.Second)) {
 		s.lastCalendar = now
-		event, err := h.nextPhotoEvent(req, now)
-		if err == nil && ctx.Err() == nil {
+		previous := s.eventData
+		if now.Sub(s.eventConfirmed) > photoEventKeepFor {
+			previous = nil
+		}
+		event, kept, err := h.nextPhotoEventKeeping(req, now, previous)
+		// A held event whose card is still valid keeps that exact card, so the
+		// display has nothing to download; only an expired one is re-rendered.
+		unchanged := kept && s.event != nil && s.eventExpiry.After(now)
+		if err == nil && ctx.Err() == nil && !unchanged {
 			s.event = nil
 			s.eventData = event
+			if event != nil && !kept {
+				s.eventConfirmed = now
+			}
 			if event != nil {
 				b := renderEvent(*event, s.screen, now)
 				expiry := now.Add(5 * time.Minute)
@@ -183,6 +200,11 @@ func (h *Handler) refreshOverlay(r *http.Request, s *overlayState) {
 				}
 				if event.end.Before(expiry) {
 					expiry = event.end
+				}
+				// A held event must not outlive its retention deadline, even
+				// if every later fetch fails.
+				if deadline := s.eventConfirmed.Add(photoEventKeepFor); kept && deadline.Before(expiry) {
+					expiry = deadline
 				}
 				s.eventExpiry = expiry
 				s.event = s.save(r.Header.Get("X-Device-ID"), "event", b, 480, 112, 506, 450, expiry)
@@ -272,12 +294,75 @@ type photoEvent struct {
 }
 
 func (h *Handler) nextPhotoEvent(r *http.Request, now time.Time) (*photoEvent, error) {
+	event, _, err := h.nextPhotoEventKeeping(r, now, nil)
+	return event, err
+}
+
+// nextPhotoEventKeeping picks the event for the photo card. The calendar
+// platform often answers with only some sources ready, and the photo card
+// drops events of the others; a failed fetch has no events at all. Unless its
+// own calendar is authoritative in the answer, neither proves that the event
+// on screen is gone, so the previous event is kept
+// (marked partial) instead of the card flickering off and on. The caller
+// passes previous only within photoEventKeepFor of its last confirmation; kept
+// reports that the result is that unconfirmed previous event.
+func (h *Handler) nextPhotoEventKeeping(r *http.Request, now time.Time, previous *photoEvent) (event *photoEvent, kept bool, err error) {
+	events, uncertain, err := h.photoEventCandidates(r, now)
+	keep := previous != nil && previous.title != "" && previous.end.After(now) && previous.end.After(previous.start)
+	if err != nil {
+		if !keep {
+			return nil, false, err
+		}
+		held := *previous
+		held.partial = true
+		return &held, true, nil
+	}
+	held := false
+	if keep && uncertain[previous.calendar] {
+		found := false
+		for _, e := range events {
+			found = found || (e.calendar == previous.calendar && e.id == previous.id)
+		}
+		if !found {
+			stale := *previous
+			stale.partial = true
+			events = append(events, stale)
+			held = true
+		}
+	}
+	event = pickPhotoEvent(events, now)
+	// The held event is absent from the fetched ones, so matching it means the
+	// result is the unconfirmed previous event.
+	kept = held && event != nil && event.calendar == previous.calendar && event.id == previous.id
+	return event, kept, nil
+}
+
+// photoEventCandidates returns the eligible events and the selected calendars
+// whose events are unknown in this answer (pending, stale, incomplete coverage
+// or failing). A ready and fresh or a disabled calendar is authoritative: an
+// event missing from it was removed, cancelled or declined.
+func (h *Handler) photoEventCandidates(r *http.Request, now time.Time) ([]photoEvent, map[string]bool, error) {
 	end := now.Add(24 * time.Hour)
 	events := []photoEvent{}
+	uncertain := map[string]bool{}
 	if h.calendarPlatformEnabled() {
-		items, err := h.fetchCalendarPlatformRaw(r, now, end, true)
+		complete := true
+		var details CalendarDetails
+		items, err := h.fetchCalendarPlatformRawDetailed(r, now, end, true, &details, &complete)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
+		}
+		if !complete {
+			known := map[string]bool{}
+			for _, source := range details.Sources {
+				fresh := source.State == "ready" && source.Stale != nil && !*source.Stale && source.ErrorCode == "" && (source.CoverageComplete == nil || *source.CoverageComplete)
+				known[source.ID] = fresh || source.State == "disabled"
+			}
+			for _, id := range h.calendarPlatformIDs {
+				if !known[id] {
+					uncertain[id] = true
+				}
+			}
 		}
 		allowed := map[string]bool{}
 		for _, id := range h.calendarPlatformIDs {
@@ -295,11 +380,11 @@ func (h *Handler) nextPhotoEvent(r *http.Request, now time.Time) (*photoEvent, e
 		}
 	} else {
 		if h.haBaseURL == "" || h.haToken == "" {
-			return nil, fmt.Errorf("calendar unavailable")
+			return nil, nil, fmt.Errorf("calendar unavailable")
 		}
 		calendars, err := h.fetchCalendarList(r)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		loc := h.calendarLocation
 		if loc == nil {
@@ -308,7 +393,7 @@ func (h *Handler) nextPhotoEvent(r *http.Request, now time.Time) (*photoEvent, e
 		for _, cal := range calendars {
 			raw, err := h.fetchCalendarHARaw(r, cal, now.In(loc).Format(time.RFC3339), end.In(loc).Format(time.RFC3339))
 			if err != nil {
-				return nil, err
+				return nil, nil, err
 			}
 			for _, v := range raw {
 				if v.Start.Date != "" {
@@ -322,6 +407,11 @@ func (h *Handler) nextPhotoEvent(r *http.Request, now time.Time) (*photoEvent, e
 			}
 		}
 	}
+	return events, uncertain, nil
+}
+
+func pickPhotoEvent(events []photoEvent, now time.Time) *photoEvent {
+	end := now.Add(24 * time.Hour)
 	filtered := events[:0]
 	for _, e := range events {
 		if e.title != "" && e.end.After(e.start) && e.end.After(now) && e.start.Before(end) {
@@ -346,9 +436,9 @@ func (h *Handler) nextPhotoEvent(r *http.Request, now time.Time) (*photoEvent, e
 		return a.title < b.title
 	})
 	if len(filtered) == 0 {
-		return nil, nil
+		return nil
 	}
-	return &filtered[0], nil
+	return &filtered[0]
 }
 func parsePhotoTime(v string, loc *time.Location) (time.Time, error) {
 	t, e := time.Parse(time.RFC3339, v)
