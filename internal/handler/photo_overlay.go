@@ -162,7 +162,14 @@ func (h *Handler) refreshOverlay(r *http.Request, s *overlayState) {
 			s.weather = s.save(r.Header.Get("X-Device-ID"), "weather", b, 236, 200, 752, 36, sourceAt.Add(30*time.Minute))
 		}
 	}
-	if s.calendarEnabled && enabled(s.photos.ShowEvent) && now.Sub(s.lastCalendar) >= time.Minute {
+	// The event card expires at most 5 minutes after rendering (sooner at the
+	// event start or end). Once it has expired, re-render on the next context
+	// request instead of waiting out the one-minute throttle, so the display does
+	// not drop the card for up to two poll intervals. Keep a short floor so a
+	// failing calendar source is not hit on every request.
+	eventExpired := s.eventData != nil && !s.eventExpiry.After(now)
+	sinceCalendar := now.Sub(s.lastCalendar)
+	if s.calendarEnabled && enabled(s.photos.ShowEvent) && (sinceCalendar >= time.Minute || (eventExpired && sinceCalendar >= 5*time.Second)) {
 		s.lastCalendar = now
 		event, err := h.nextPhotoEvent(req, now)
 		if err == nil && ctx.Err() == nil {

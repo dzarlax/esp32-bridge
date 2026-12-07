@@ -396,3 +396,56 @@ func TestPhotoPartialCalendarRequiresKnownCoverageAndClearsOldCard(t *testing.T)
 		}
 	}
 }
+
+// An expired event card is re-rendered on the next context request instead of
+// waiting out the one-minute calendar throttle, with a short floor between
+// source requests.
+func TestPhotoEventRefreshesAfterExpiry(t *testing.T) {
+	now := time.Now().UTC()
+	calls := 0
+	client := &http.Client{Transport: overlayTransport(func(r *http.Request) (*http.Response, error) {
+		calls++
+		body := fmt.Sprintf(`{"complete":true,"sources":[{"calendar_id":"a","status":"ready","stale":false}],"items":[{"id":"1","calendar_id":"a","title":"Meeting","start":{"date_time":%q},"end":{"date_time":%q}}]}`, now.Add(-time.Minute).Format(time.RFC3339), now.Add(time.Hour).Format(time.RFC3339))
+		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(body)), Header: http.Header{}}, nil
+	})}
+	h := New(fetcher.NewOrchestrator(nil, cache.New(), time.Second), "secret", "", "", nil, nil, client)
+	h.SetCalendarPlatform("https://calendar.test", "token", []string{"a"}, "Europe/Belgrade")
+	h.SetPhotoOverlaySettings(settings.Screen{Locale: "en", Timezone: "Europe/Belgrade", ClockFormat: "24h"}, settings.Photos{}, false, true)
+	device := strings.Repeat("a", 32)
+	context := func() overlayContext {
+		r := httptest.NewRequest("GET", "/api/photo-frame/v1/context", nil)
+		r.Header.Set("X-API-Key", "secret")
+		r.Header.Set("X-Device-ID", device)
+		w := httptest.NewRecorder()
+		h.PhotoContext(w, r)
+		var c overlayContext
+		if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &c) != nil {
+			t.Fatalf("context %d %s", w.Code, w.Body.String())
+		}
+		return c
+	}
+	if c := context(); len(c.Blocks) != 1 || calls != 1 {
+		t.Fatalf("initial render: %d blocks, %d calls", len(c.Blocks), calls)
+	}
+	expire := func(since time.Duration) {
+		h.overlay.eventExpiry = time.Now().Add(-time.Second)
+		h.overlay.event.ExpiresAt = h.overlay.eventExpiry.Unix()
+		h.overlay.lastCalendar = time.Now().Add(-since)
+	}
+	// Within the 5 s floor the source is not asked again and the expired card is withheld.
+	expire(2 * time.Second)
+	if c := context(); len(c.Blocks) != 0 || calls != 1 {
+		t.Fatalf("floor: %d blocks, %d calls", len(c.Blocks), calls)
+	}
+	// 30 s after the last refresh (inside the old one-minute throttle) it is re-rendered.
+	expire(30 * time.Second)
+	c := context()
+	if len(c.Blocks) != 1 || calls != 2 || c.Blocks[0].ExpiresAt <= time.Now().Unix() {
+		t.Fatalf("refresh after expiry: %d blocks, %d calls", len(c.Blocks), calls)
+	}
+	// A live card keeps the one-minute throttle.
+	h.overlay.lastCalendar = time.Now().Add(-30 * time.Second)
+	if c := context(); len(c.Blocks) != 1 || calls != 2 {
+		t.Fatalf("throttle: %d blocks, %d calls", len(c.Blocks), calls)
+	}
+}
