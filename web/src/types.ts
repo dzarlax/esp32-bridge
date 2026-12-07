@@ -230,7 +230,9 @@ export function clone<T>(value: T): T {
 export function isCommandFinal(command: Command | null | undefined): boolean {
   return (
     !command ||
-    ["succeeded", "failed", "expired", "cancelled", "interrupted"].includes(
+    // "unknown": an OTA install whose image never confirmed (e.g. rolled back);
+    // the Bridge accepts a new command, so the panel must not block on it.
+    ["succeeded", "failed", "unknown", "expired", "cancelled", "interrupted"].includes(
       command.state,
     )
   );
