@@ -34,6 +34,7 @@ func (h *Handler) PhotoManifest(w http.ResponseWriter, r *http.Request) {
 	if h.overlay != nil {
 		m.OverlayContextVersion = 2
 		m.SceneContextVersion = 3
+		m.InfoContextVersion = 4
 	}
 	_ = json.NewEncoder(w).Encode(m)
 }

@@ -147,6 +147,30 @@ type immichAsset struct {
 	Checksum   string `json:"checksum"`
 	UpdatedAt  string `json:"updatedAt"`
 	IsEdited   *bool  `json:"isEdited"`
+	// Caption data; optional, never required for a valid listing.
+	LocalDateTime string `json:"localDateTime"`
+	ExifInfo      *struct {
+		City    string `json:"city"`
+		State   string `json:"state"`
+		Country string `json:"country"`
+	} `json:"exifInfo"`
+}
+
+// caption extracts the local capture date and the most specific place name.
+func (a immichAsset) caption() (taken, place string) {
+	if len(a.LocalDateTime) >= 10 {
+		if _, err := time.Parse("2006-01-02", a.LocalDateTime[:10]); err == nil {
+			taken = a.LocalDateTime[:10]
+		}
+	}
+	if e := a.ExifInfo; e != nil {
+		for _, p := range []string{e.City, e.State, e.Country} {
+			if place = DisplayText(p, 48); place != "" {
+				break
+			}
+		}
+	}
+	return taken, place
 }
 
 func readJSON(resp *http.Response, dst any) error {
@@ -218,8 +242,9 @@ func (s *ImmichSource) list(ctx context.Context) ([]Asset, error) {
 			return nil, errors.New("Immich pagination page limit exceeded")
 		}
 		query := map[string]any{
-			"size":   immichPageSize,
-			"filter": json.RawMessage(filter),
+			"size":     immichPageSize,
+			"filter":   json.RawMessage(filter),
+			"withExif": true,
 		}
 		if cursor != nil {
 			query["cursor"] = *cursor
@@ -257,7 +282,8 @@ func (s *ImmichSource) list(ctx context.Context) ([]Asset, error) {
 				continue
 			}
 			seenIDs[item.ID] = struct{}{}
-			assets = append(assets, Asset{ID: item.ID, Revision: item.Checksum + ":" + item.UpdatedAt + ":" + fmt.Sprint(*item.IsEdited)})
+			taken, place := item.caption()
+			assets = append(assets, Asset{ID: item.ID, Revision: item.Checksum + ":" + item.UpdatedAt + ":" + fmt.Sprint(*item.IsEdited), Taken: taken, Place: place})
 		}
 		if bytes.Equal(bytes.TrimSpace(page.Assets.NextCursor), []byte("null")) {
 			break

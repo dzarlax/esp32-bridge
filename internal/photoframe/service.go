@@ -19,7 +19,11 @@ import (
 	"time"
 )
 
-type Asset struct{ ID, Revision string }
+type Asset struct {
+	ID, Revision string
+	// Optional caption data: local capture date (YYYY-MM-DD) and place name.
+	Taken, Place string
+}
 type Source interface {
 	List(context.Context) ([]Asset, error)
 	Open(context.Context, Asset) (io.ReadCloser, error)
@@ -31,12 +35,20 @@ type FocusSource interface {
 	Focus(context.Context, Asset) (*FocusBox, bool)
 }
 type Frame struct {
-	ID     string `json:"id"`
-	SHA256 string `json:"sha256"`
+	ID     string     `json:"id"`
+	SHA256 string     `json:"sha256"`
+	Meta   *FrameMeta `json:"meta,omitempty"`
+}
+
+// FrameMeta captions a frame: when (local date) and where the photo was taken.
+type FrameMeta struct {
+	Taken string `json:"taken,omitempty"`
+	Place string `json:"place,omitempty"`
 }
 type Manifest struct {
 	OverlayContextVersion int     `json:"overlay_context_version,omitempty"`
 	SceneContextVersion   int     `json:"scene_context_version,omitempty"`
+	InfoContextVersion    int     `json:"info_context_version,omitempty"`
 	Version               int     `json:"version"`
 	State                 string  `json:"state"`
 	Generation            string  `json:"generation"`
@@ -79,6 +91,8 @@ type Service struct {
 	shapes map[string][2]int
 	// prefetched holds previews read while probing a pair partner during one refresh.
 	prefetched map[string][]byte
+	// meta captions window entries (asset or pair key); refresh-goroutine only.
+	meta map[string]*FrameMeta
 }
 
 func New(enabled bool, source Source, idle, interval, stale, limit int) *Service {
@@ -91,7 +105,7 @@ func New(enabled bool, source Source, idle, interval, stale, limit int) *Service
 			state = "unavailable"
 		}
 	}
-	return &Service{renderOptions: RenderOptions{Layout: "adaptive", CropLimitPercent: 10}, manifest: Manifest{Version: 1, State: state, Generation: hex.EncodeToString(nonce[:]), Idle: idle, Interval: interval, Stale: stale, Width: Width, Height: Height, Format: "rgb565le", Bytes: FrameBytes, Frames: []Frame{}}, cache: map[string]*cached{}, limit: limit, source: source, enabled: enabled, transfers: make(chan struct{}, 2), byAsset: map[string]string{}, shuffle: mrand.Shuffle, pairs: map[string][2]string{}, shapes: map[string][2]int{}}
+	return &Service{renderOptions: RenderOptions{Layout: "adaptive", CropLimitPercent: 10}, manifest: Manifest{Version: 1, State: state, Generation: hex.EncodeToString(nonce[:]), Idle: idle, Interval: interval, Stale: stale, Width: Width, Height: Height, Format: "rgb565le", Bytes: FrameBytes, Frames: []Frame{}}, cache: map[string]*cached{}, limit: limit, source: source, enabled: enabled, transfers: make(chan struct{}, 2), byAsset: map[string]string{}, shuffle: mrand.Shuffle, pairs: map[string][2]string{}, shapes: map[string][2]int{}, meta: map[string]*FrameMeta{}}
 }
 
 // Configure is called only before Run; each runtime snapshot owns its service.
@@ -287,6 +301,7 @@ func (s *Service) refresh(parent context.Context) {
 					}
 					if c != nil {
 						s.pairs[pk] = [2]string{k, kb}
+						s.meta[pk] = pairMeta(a, b)
 						s.window = append(s.window, pk)
 						s.pos += 2
 						attempts++
@@ -323,6 +338,7 @@ func (s *Service) refresh(parent context.Context) {
 			}
 			s.store(k, frame)
 		}
+		s.meta[k] = assetMeta(a)
 		s.window = append(s.window, k)
 		s.pos++
 	}
@@ -333,12 +349,17 @@ func (s *Service) refresh(parent context.Context) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	frames := make([]Frame, 0, len(s.window))
+	meta := make(map[string]*FrameMeta, len(s.window))
 	for _, k := range s.window {
 		if c := s.cache[s.byAsset[k]]; c != nil {
-			frames = append(frames, c.frame)
+			f := c.frame
+			f.Meta = s.meta[k]
+			meta[k] = s.meta[k]
+			frames = append(frames, f)
 			c.published = time.Now()
 		}
 	}
+	s.meta = meta
 	if len(frames) == 0 {
 		s.manifest.State = "unavailable"
 		s.manifest.Frames = []Frame{}
@@ -538,7 +559,7 @@ func (s *Service) setState(state string) {
 type FixtureSource struct{}
 
 func (FixtureSource) List(context.Context) ([]Asset, error) {
-	return []Asset{{"red", "1"}, {"green", "1"}, {"blue", "1"}}, nil
+	return []Asset{{ID: "red", Revision: "1"}, {ID: "green", Revision: "1"}, {ID: "blue", Revision: "1"}}, nil
 }
 func (FixtureSource) Open(ctx context.Context, a Asset) (io.ReadCloser, error) {
 	if err := ctx.Err(); err != nil {
@@ -566,4 +587,32 @@ func (FixtureSource) Open(ctx context.Context, a Asset) (io.ReadCloser, error) {
 		return nil, err
 	}
 	return io.NopCloser(bytes.NewReader(b.Bytes())), nil
+}
+
+// assetMeta returns a frame caption for one photo, nil when nothing is known.
+func assetMeta(a Asset) *FrameMeta {
+	if a.Taken == "" && a.Place == "" {
+		return nil
+	}
+	return &FrameMeta{Taken: a.Taken, Place: a.Place}
+}
+
+// pairMeta captions a pair only with what both photos share: the date when
+// both were taken in the same month (the earlier day), the place when equal
+// or known for one photo only.
+func pairMeta(a, b Asset) *FrameMeta {
+	m := FrameMeta{}
+	if len(a.Taken) == 10 && len(b.Taken) == 10 && a.Taken[:7] == b.Taken[:7] {
+		m.Taken = min(a.Taken, b.Taken)
+	}
+	switch {
+	case a.Place == b.Place, b.Place == "":
+		m.Place = a.Place
+	case a.Place == "":
+		m.Place = b.Place
+	}
+	if m.Taken == "" && m.Place == "" {
+		return nil
+	}
+	return &m
 }
