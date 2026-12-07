@@ -459,3 +459,60 @@ func TestImmichUnknownLengthPreviewLimit(t *testing.T) {
 		t.Fatalf("unbounded preview: %v", err)
 	}
 }
+
+func TestImmichFocusIsBestEffort(t *testing.T) {
+	var facesStatus = http.StatusOK
+	var facesBody any = []map[string]any{
+		{"boundingBoxX1": 100, "boundingBoxY1": 200, "boundingBoxX2": 200, "boundingBoxY2": 300, "imageWidth": 1000, "imageHeight": 1000},
+		{"boundingBoxX1": 600, "boundingBoxY1": 250, "boundingBoxX2": 700, "boundingBoxY2": 400, "imageWidth": 1000, "imageHeight": 1000},
+		{"boundingBoxX1": 1, "boundingBoxY1": 1, "boundingBoxX2": 2, "boundingBoxY2": 2, "imageWidth": 0, "imageHeight": 0},
+	}
+	source, _ := newTestSource(t, func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/api/albums/"+testAlbumID:
+			albumResponse(w)
+		case r.URL.Path == "/api/search/metadata":
+			searchResponse(w, []testImmichAsset{eligibleAsset(testAssetID)}, nil)
+		case r.URL.Path == "/api/faces":
+			if r.URL.Query().Get("id") != testAssetID || r.Header.Get("X-API-Key") != testAPIKey {
+				http.Error(w, "bad request", http.StatusBadRequest)
+				return
+			}
+			if facesStatus != http.StatusOK {
+				w.WriteHeader(facesStatus)
+				return
+			}
+			writeJSON(w, facesBody)
+		default:
+			http.NotFound(w, r)
+		}
+	})
+	assets, err := source.List(context.Background())
+	if err != nil || len(assets) != 1 {
+		t.Fatal(assets, err)
+	}
+	box, ok := source.Focus(context.Background(), assets[0])
+	if !ok || box.X1 != 0.1 || box.Y1 != 0.2 || box.X2 != 0.7 || box.Y2 != 0.4 {
+		t.Fatalf("focus = %+v, %v", box, ok)
+	}
+	// An asset outside the latest listing is never queried.
+	if _, ok := source.Focus(context.Background(), Asset{ID: testAssetID2, Revision: assets[0].Revision}); ok {
+		t.Fatal("focus for an unlisted asset")
+	}
+	// A key without face access only loses focus; the album stays readable.
+	facesStatus = http.StatusForbidden
+	if _, ok := source.Focus(context.Background(), assets[0]); ok {
+		t.Fatal("focus despite forbidden faces")
+	}
+	source.mu.RLock()
+	_, still := source.allowlist[testAssetID]
+	source.mu.RUnlock()
+	if !still {
+		t.Fatal("forbidden faces cleared the album allowlist")
+	}
+	facesStatus = http.StatusOK
+	facesBody = []map[string]any{}
+	if _, ok := source.Focus(context.Background(), assets[0]); ok {
+		t.Fatal("focus without faces")
+	}
+}

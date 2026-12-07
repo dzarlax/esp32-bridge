@@ -24,6 +24,12 @@ type Source interface {
 	List(context.Context) ([]Asset, error)
 	Open(context.Context, Asset) (io.ReadCloser, error)
 }
+
+// FocusSource is optionally implemented by a Source that knows where the
+// important part of a photo is (faces). A miss only means a centred crop.
+type FocusSource interface {
+	Focus(context.Context, Asset) (*FocusBox, bool)
+}
 type Frame struct {
 	ID     string `json:"id"`
 	SHA256 string `json:"sha256"`
@@ -67,6 +73,12 @@ type Service struct {
 	window            []string
 	smallSteps        int
 	shuffle           func(int, func(int, int))
+	// pairs maps a window key of a portrait pair to its two asset keys.
+	pairs map[string][2]string
+	// shapes caches each asset's displayed size, so pairing needs no refetch.
+	shapes map[string][2]int
+	// prefetched holds previews read while probing a pair partner during one refresh.
+	prefetched map[string][]byte
 }
 
 func New(enabled bool, source Source, idle, interval, stale, limit int) *Service {
@@ -79,7 +91,7 @@ func New(enabled bool, source Source, idle, interval, stale, limit int) *Service
 			state = "unavailable"
 		}
 	}
-	return &Service{renderOptions: RenderOptions{Layout: "adaptive", CropLimitPercent: 10}, manifest: Manifest{Version: 1, State: state, Generation: hex.EncodeToString(nonce[:]), Idle: idle, Interval: interval, Stale: stale, Width: Width, Height: Height, Format: "rgb565le", Bytes: FrameBytes, Frames: []Frame{}}, cache: map[string]*cached{}, limit: limit, source: source, enabled: enabled, transfers: make(chan struct{}, 2), byAsset: map[string]string{}, shuffle: mrand.Shuffle}
+	return &Service{renderOptions: RenderOptions{Layout: "adaptive", CropLimitPercent: 10}, manifest: Manifest{Version: 1, State: state, Generation: hex.EncodeToString(nonce[:]), Idle: idle, Interval: interval, Stale: stale, Width: Width, Height: Height, Format: "rgb565le", Bytes: FrameBytes, Frames: []Frame{}}, cache: map[string]*cached{}, limit: limit, source: source, enabled: enabled, transfers: make(chan struct{}, 2), byAsset: map[string]string{}, shuffle: mrand.Shuffle, pairs: map[string][2]string{}, shapes: map[string][2]int{}}
 }
 
 // Configure is called only before Run; each runtime snapshot owns its service.
@@ -149,6 +161,8 @@ func assetKey(a Asset) string {
 func (s *Service) refresh(parent context.Context) {
 	ctx, cancel := context.WithTimeout(parent, 30*time.Second)
 	defer cancel()
+	s.prefetched = map[string][]byte{}
+	defer func() { s.prefetched = nil }()
 	assets, err := s.source.List(ctx)
 	if err != nil {
 		if errors.Is(err, ErrAccessDenied) {
@@ -226,37 +240,72 @@ func (s *Service) refresh(parent context.Context) {
 		a := s.cycle[s.pos]
 		k := assetKey(a)
 		attempts++
-		if contains(s.window, k) {
+		if s.inWindow(k) {
 			s.pos++
 			continue
+		}
+		if s.pos+1 < len(s.cycle) {
+			b := s.cycle[s.pos+1]
+			kb := assetKey(b)
+			if kb != k && !s.inWindow(kb) {
+				pa, err := s.pairable(ctx, a)
+				if errors.Is(err, ErrAccessDenied) {
+					s.revokeSource()
+					return
+				}
+				pb := false
+				if pa {
+					pb, err = s.pairable(ctx, b)
+					if errors.Is(err, ErrAccessDenied) {
+						s.revokeSource()
+						return
+					}
+				}
+				if pa && pb {
+					pk := pairKey(k, kb)
+					s.mu.RLock()
+					c := s.cache[s.byAsset[pk]]
+					s.mu.RUnlock()
+					if c == nil {
+						if s.makeRoom() {
+							s.window = previousWindow
+							break
+						}
+						left, errA := s.fetch(ctx, a)
+						right, errB := s.fetch(ctx, b)
+						if errors.Is(errA, ErrAccessDenied) || errors.Is(errB, ErrAccessDenied) {
+							s.revokeSource()
+							return
+						}
+						if errA == nil && errB == nil {
+							data, e := RenderPair(ctx, left, right, s.focus(ctx, a), s.focus(ctx, b))
+							if e == nil {
+								s.store(pk, data)
+								c = &cached{}
+							}
+						}
+					}
+					if c != nil {
+						s.pairs[pk] = [2]string{k, kb}
+						s.window = append(s.window, pk)
+						s.pos += 2
+						attempts++
+						continue
+					}
+					// A failed pair falls back to rendering this photo alone.
+				}
+			}
 		}
 		s.mu.RLock()
 		id := s.byAsset[k]
 		c := s.cache[id]
 		s.mu.RUnlock()
 		if c == nil {
-			s.mu.Lock()
-			now := time.Now()
-			for old, v := range s.cache {
-				if len(s.cache) < s.limit {
-					break
-				}
-				if v.pins == 0 && now.Sub(v.published) >= 120*time.Second && !frameContains(s.manifest.Frames, old) {
-					delete(s.cache, old)
-					for ak, aid := range s.byAsset {
-						if aid == old {
-							delete(s.byAsset, ak)
-						}
-					}
-				}
-			}
-			full := len(s.cache) >= s.limit
-			s.mu.Unlock()
-			if full {
+			if s.makeRoom() {
 				s.window = previousWindow
 				break
 			}
-			r, e := s.source.Open(ctx, a)
+			data, e := s.fetch(ctx, a)
 			if e != nil {
 				if errors.Is(e, ErrAccessDenied) {
 					s.revokeSource()
@@ -265,26 +314,14 @@ func (s *Service) refresh(parent context.Context) {
 				s.pos++
 				continue
 			}
-			data, e := RenderWithOptions(ctx, r, s.renderOptions)
-			_ = r.Close()
+			options := s.renderOptions
+			options.Focus = s.focus(ctx, a)
+			frame, e := RenderWithOptions(ctx, bytes.NewReader(data), options)
 			if e != nil {
 				s.pos++
 				continue
 			}
-			sum := sha256.Sum256(data)
-			idHash := sha256.New()
-			_, _ = idHash.Write([]byte("rgb565le-1024x600-v1\x00"))
-			_, _ = idHash.Write(data)
-			id = hex.EncodeToString(idHash.Sum(nil))
-			c = &cached{frame: Frame{ID: id, SHA256: hex.EncodeToString(sum[:])}, data: data}
-			s.mu.Lock()
-			if prior := s.cache[id]; prior != nil {
-				c = prior
-			} else {
-				s.cache[id] = c
-			}
-			s.byAsset[k] = id
-			s.mu.Unlock()
+			s.store(k, frame)
 		}
 		s.window = append(s.window, k)
 		s.pos++
@@ -311,6 +348,112 @@ func (s *Service) refresh(parent context.Context) {
 	s.manifest.State = "ready"
 }
 
+func pairKey(left, right string) string {
+	h := sha256.Sum256([]byte("pair\x00" + left + "\x00" + right))
+	return "pair-" + hex.EncodeToString(h[:])
+}
+
+// inWindow reports whether an asset is already on screen, alone or in a pair.
+func (s *Service) inWindow(k string) bool {
+	for _, w := range s.window {
+		if w == k {
+			return true
+		}
+		if members, ok := s.pairs[w]; ok && (members[0] == k || members[1] == k) {
+			return true
+		}
+	}
+	return false
+}
+
+// makeRoom evicts old unpinned frames; true means the cache is still full.
+func (s *Service) makeRoom() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	now := time.Now()
+	for old, v := range s.cache {
+		if len(s.cache) < s.limit {
+			break
+		}
+		if v.pins == 0 && now.Sub(v.published) >= 120*time.Second && !frameContains(s.manifest.Frames, old) {
+			delete(s.cache, old)
+			for ak, aid := range s.byAsset {
+				if aid == old {
+					delete(s.byAsset, ak)
+				}
+			}
+		}
+	}
+	return len(s.cache) >= s.limit
+}
+
+func (s *Service) store(key string, data []byte) {
+	sum := sha256.Sum256(data)
+	idHash := sha256.New()
+	_, _ = idHash.Write([]byte("rgb565le-1024x600-v1\x00"))
+	_, _ = idHash.Write(data)
+	id := hex.EncodeToString(idHash.Sum(nil))
+	s.mu.Lock()
+	if s.cache[id] == nil {
+		s.cache[id] = &cached{frame: Frame{ID: id, SHA256: hex.EncodeToString(sum[:])}, data: data}
+	}
+	s.byAsset[key] = id
+	s.mu.Unlock()
+}
+
+// fetch reads an asset's preview, reusing one read while probing for a pair.
+func (s *Service) fetch(ctx context.Context, a Asset) ([]byte, error) {
+	k := assetKey(a)
+	if data, ok := s.prefetched[k]; ok {
+		delete(s.prefetched, k)
+		return data, nil
+	}
+	r, err := s.source.Open(ctx, a)
+	if err != nil {
+		return nil, err
+	}
+	defer r.Close()
+	return readSource(r)
+}
+
+// pairable reports whether an asset is a portrait that goes into a pair. Its
+// shape is remembered; a preview read for it is kept for this refresh.
+func (s *Service) pairable(ctx context.Context, a Asset) (bool, error) {
+	if s.renderOptions.Layout == "cover" {
+		return false, nil
+	}
+	k := assetKey(a)
+	shape, known := s.shapes[k]
+	if !known {
+		data, err := s.fetch(ctx, a)
+		if err != nil {
+			return false, err
+		}
+		if s.prefetched != nil {
+			s.prefetched[k] = data
+		}
+		w, h, err := PhotoShape(data)
+		if err != nil {
+			return false, nil
+		}
+		shape = [2]int{w, h}
+		s.shapes[k] = shape
+	}
+	return Pairable(shape[0], shape[1], s.renderOptions), nil
+}
+
+func (s *Service) focus(ctx context.Context, a Asset) *FocusBox {
+	fs, ok := s.source.(FocusSource)
+	if !ok {
+		return nil
+	}
+	box, ok := fs.Focus(ctx, a)
+	if !ok {
+		return nil
+	}
+	return box
+}
+
 // Existing transfers own their borrowed byte slice. Removing the cache entry
 // revokes new requests without invalidating those slices or their release hook.
 func (s *Service) pruneSource(assets []Asset) {
@@ -323,10 +466,22 @@ func (s *Service) pruneSource(assets []Asset) {
 	s.lastSourceSuccess = time.Now()
 	retained := make(map[string]bool)
 	for key, id := range s.byAsset {
-		if !allowed[key] {
+		keep := allowed[key]
+		if members, ok := s.pairs[key]; ok {
+			keep = allowed[members[0]] && allowed[members[1]]
+			if !keep {
+				delete(s.pairs, key)
+			}
+		}
+		if !keep {
 			delete(s.byAsset, key)
 		} else {
 			retained[id] = true
+		}
+	}
+	for key := range s.shapes {
+		if !allowed[key] {
+			delete(s.shapes, key)
 		}
 	}
 	for id := range s.cache {
@@ -347,6 +502,8 @@ func (s *Service) revokeSource() {
 	s.mu.Lock()
 	s.cache = map[string]*cached{}
 	s.byAsset = map[string]string{}
+	s.pairs = map[string][2]string{}
+	s.shapes = map[string][2]int{}
 	s.lastSourceSuccess = time.Time{}
 	s.manifest.State = "unavailable"
 	s.manifest.Frames = []Frame{}
