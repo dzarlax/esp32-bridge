@@ -2,7 +2,7 @@ name: Build & Push
 
 on:
   push:
-    branches: [main, security/2026-10-25-remediation]
+    branches: [main]
     paths-ignore:
       - "*.md"
       - "docs/**"
@@ -44,8 +44,33 @@ jobs:
           docker pull traefik:v3.7.16@sha256:c8a121e4bb1347e8fd52657fab12f2cb70b68f8a018895e2068f92c9e519b9c2
           deploy/voice-pairing/test-traefik-system.sh
 
+  # Pull requests only check that the image builds: no registry login, no push,
+  # read-only token.
+  docker-check:
+    name: Docker Build
+    if: github.event_name == 'pull_request'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: false
+          platforms: linux/amd64
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
   docker:
     name: Docker Build & Push
+    if: github.event_name != 'pull_request'
     needs: build
     runs-on: ubuntu-latest
     permissions:
@@ -78,7 +103,7 @@ jobs:
         uses: docker/build-push-action@v6
         with:
           context: .
-          push: ${{ (github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/security/2026-10-25-remediation')) || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') }}
+          push: ${{ github.ref == 'refs/heads/main' }}
           platforms: linux/amd64
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
